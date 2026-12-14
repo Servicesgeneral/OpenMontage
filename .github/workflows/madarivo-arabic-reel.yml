@@ -1,0 +1,106 @@
+name: Madarivo Arabic reel test
+on:
+  push:
+    branches:
+      - madarivo/studio-setup
+    paths:
+      - '.github/workflows/madarivo-arabic-reel.yml'
+      - 'remotion-composer/src/madarivo-arabic.tsx'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+      - name: Install prerequisites and Arabic font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-hosny-amiri fonts-noto-core
+          fc-match Amiri
+      - name: Install OpenMontage
+        run: make setup PYTHON_VERSION=3.12
+      - name: Generate four Arabic narration segments locally
+        run: |
+          mkdir -p studio-output /tmp/piper-voice
+          base=https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium
+          for file in ar_JO-kareem-medium.onnx ar_JO-kareem-medium.onnx.json MODEL_CARD; do
+            curl --fail --location --retry 3 --max-time 180 "$base/$file" -o "/tmp/piper-voice/$file"
+          done
+          cp /tmp/piper-voice/MODEL_CARD studio-output/voice-model-license.txt
+          .venv/bin/python -m pip show piper-tts
+          .venv/bin/python - <<'PY'
+          import subprocess, pathlib, sys
+          out=pathlib.Path("studio-output")
+          lines=[
+              "رابط واحد قد يعرض حسابك للخطر. لا تضغط قبل أن تتحقق.",
+              "افحص عنوان الموقع، وانتبه للأحرف الزائدة والنطاقات المشابهة.",
+              "لا تشارك رمز التحقق، ولا تدخل كلمة المرور من رابط مجهول.",
+              "افتح التطبيق الرسمي، وتحقق من الرسالة قبل اتخاذ أي إجراء."
+          ]
+          for i,line in enumerate(lines):
+              raw=out/f"raw-{i}.wav"
+              segment=out/f"segment-{i}.wav"
+              subprocess.run([sys.executable,"-m","piper","-m","/tmp/piper-voice/ar_JO-kareem-medium.onnx","-f",str(raw)],input=line+"\n",text=True,check=True)
+              duration=float(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1",str(raw)],text=True))
+              if duration<=0: raise RuntimeError("Empty narration")
+              factor=max(1,duration/4.55)
+              filters=[]
+              while factor>2:
+                  filters.append("atempo=2")
+                  factor/=2
+              filters += [f"atempo={factor:.6f}","adelay=180:all=1","apad","atrim=duration=5"]
+              subprocess.run(["ffmpeg","-v","error","-y","-i",str(raw),"-af",",".join(filters),"-ar","48000","-ac","1",str(segment)],check=True)
+          concat=out/"concat.txt"
+          concat.write_text("".join(f"file 'segment-{i}.wav'\n" for i in range(4)))
+          subprocess.run(["ffmpeg","-v","error","-y","-f","concat","-safe","0","-i",str(concat),"-c:a","pcm_s16le",str(out/"narration.wav")],check=True)
+          PY
+      - name: Render vertical motion graphics
+        working-directory: remotion-composer
+        run: |
+          npx --no-install remotion render src/madarivo-arabic.tsx MadarivoArabicReel ../studio-output/visual.mp4 --codec=h264 --concurrency=2
+      - name: Combine video and narration
+        run: |
+          ffmpeg -v error -y -i studio-output/visual.mp4 -i studio-output/narration.wav -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -movflags +faststart -t 20 studio-output/madarivo-arabic-reel.mp4
+      - name: Verify dimensions duration and audible signal
+        run: |
+          ffprobe -v error -show_streams -show_format -of json studio-output/madarivo-arabic-reel.mp4 > studio-output/report.json
+          ffmpeg -hide_banner -i studio-output/madarivo-arabic-reel.mp4 -vn -af volumedetect -f null - 2>studio-output/audio-check.txt
+          python - <<'PY'
+          import json,re,pathlib
+          p=pathlib.Path("studio-output")
+          report=json.loads((p/"report.json").read_text())
+          v=next(x for x in report["streams"] if x["codec_type"]=="video")
+          a=next(x for x in report["streams"] if x["codec_type"]=="audio")
+          assert (v["width"],v["height"])==(1080,1920)
+          assert v["avg_frame_rate"]=="30/1"
+          assert abs(float(report["format"]["duration"])-20)<.15
+          assert a["codec_name"]=="aac"
+          m=re.search(r"max_volume:\s*(-?[0-9.]+) dB",(p/"audio-check.txt").read_text())
+          assert m and float(m.group(1))>-35, "Missing audible signal"
+          print("Technical checks passed; listening and visual review still required.")
+          PY
+          ffmpeg -v error -i studio-output/madarivo-arabic-reel.mp4 -vf "fps=1/5,scale=270:480,tile=4x1" -frames:v 1 studio-output/contact-sheet.jpg
+          ffmpeg -v error -i studio-output/madarivo-arabic-reel.mp4 -f null -
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: madarivo-arabic-reel-test
+          path: |
+            studio-output/madarivo-arabic-reel.mp4
+            studio-output/report.json
+            studio-output/audio-check.txt
+            studio-output/contact-sheet.jpg
+            studio-output/voice-model-license.txt
+          if-no-files-found: warn
+          retention-days: 7
