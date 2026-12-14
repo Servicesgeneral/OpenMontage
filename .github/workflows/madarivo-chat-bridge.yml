@@ -1,0 +1,125 @@
+name: Madarivo chat-to-video bridge
+on:
+  push:
+    branches:
+      - madarivo/studio-config
+    paths:
+      - 'studio-requests/current.json'
+      - '.github/workflows/madarivo-chat-bridge.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+      - name: Install tested zero-key rendering stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-hosny-amiri fonts-noto-core
+          make setup PYTHON_VERSION=3.12
+      - name: Prepare and validate request
+        run: |
+          mkdir -p bridge-output
+          .venv/bin/python - <<'PY'
+          import json, pathlib, re
+          q=json.loads(pathlib.Path("studio-requests/current.json").read_text())
+          assert re.fullmatch(r"[a-z0-9][a-z0-9-]{0,59}",q["id"])
+          assert re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,79}",q["composition_id"])
+          assert q["mode"]=="bespoke-remotion"
+          assert (q["width"],q["height"]) in {(1080,1920),(1920,1080)}
+          assert q["fps"]==30
+          assert isinstance(q["art_direction"],str) and q["art_direction"].strip()
+          assert 1<=len(q["segments"])<=12
+          for s in q["segments"]:
+              assert type(s["seconds"]) in (int,float) and 2<=s["seconds"]<=15
+              assert isinstance(s["narration"],str) and 0<len(s["narration"].strip())<=300
+          assert sum(s["seconds"] for s in q["segments"])<=60
+          entry=pathlib.Path("remotion-composer/studio-jobs")/q["id"]/"index.tsx"
+          assert entry.is_file()
+          pathlib.Path("bridge-output/request.json").write_text(json.dumps(q,ensure_ascii=False,indent=2))
+          PY
+      - name: Prepare local Arabic voice
+        run: |
+          mkdir -p /tmp/piper-voice
+          base=https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium
+          for file in ar_JO-kareem-medium.onnx ar_JO-kareem-medium.onnx.json MODEL_CARD; do
+            curl --fail --location --retry 3 --max-time 180 "$base/$file" -o "/tmp/piper-voice/$file"
+          done
+          cp /tmp/piper-voice/MODEL_CARD bridge-output/voice-model-license.txt
+      - name: Generate narration and render through native OpenMontage tool
+        run: |
+          .venv/bin/python - <<'PY'
+          import json, pathlib, subprocess, sys
+          from tools.video.video_compose import VideoCompose
+          out=pathlib.Path("bridge-output").resolve()
+          q=json.loads((out/"request.json").read_text())
+          total=sum(s["seconds"] for s in q["segments"])
+          for i,s in enumerate(q["segments"]):
+              raw=out/f"raw-{i}.wav"
+              segment=out/f"segment-{i}.wav"
+              subprocess.run([sys.executable,"-m","piper","-m","/tmp/piper-voice/ar_JO-kareem-medium.onnx","-f",str(raw)],input=s["narration"]+"\n",text=True,check=True)
+              duration=float(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1",str(raw)],text=True))
+              assert duration>0
+              factor=max(1,duration/(s["seconds"]-.4))
+              filters=[]
+              while factor>2:
+                  filters.append("atempo=2")
+                  factor/=2
+              filters += [f"atempo={factor:.6f}","adelay=180:all=1","apad",f"atrim=duration={s['seconds']}"]
+              subprocess.run(["ffmpeg","-v","error","-y","-i",str(raw),"-af",",".join(filters),"-ar","48000","-ac","1",str(segment)],check=True)
+          concat=out/"concat.txt"
+          concat.write_text("".join(f"file 'segment-{i}.wav'\n" for i in range(len(q["segments"]))))
+          subprocess.run(["ffmpeg","-v","error","-y","-f","concat","-safe","0","-i",str(concat),"-c:a","pcm_s16le",str(out/"narration.wav")],check=True)
+          public_dir=out/"public"
+          public_dir.mkdir(exist_ok=True)
+          decisions={"render_runtime":"remotion","composition_mode":"atelier","total_duration_seconds":total,"bespoke":{"entry":f"remotion-composer/studio-jobs/{q['id']}/index.tsx","composition_id":q["composition_id"],"art_direction":q["art_direction"],"public_dir":str(public_dir),"concurrency":2,"crf":18}}
+          result=VideoCompose().execute({"operation":"render","edit_decisions":decisions,"audio_path":str(out/"narration.wav"),"output_path":str(out/"final.mp4"),"script_text":" ".join(s["narration"] for s in q["segments"])})
+          (out/"native-review.json").write_text(json.dumps({"success":result.success,"error":result.error,"data":result.data},ensure_ascii=False,indent=2,default=str))
+          if not result.success: raise RuntimeError(result.error)
+          PY
+      - name: Validate final output
+        run: |
+          ffprobe -v error -show_streams -show_format -of json bridge-output/final.mp4 > bridge-output/report.json
+          ffmpeg -hide_banner -i bridge-output/final.mp4 -vn -af volumedetect -f null - 2>bridge-output/audio-check.txt
+          python - <<'PY'
+          import json,re,pathlib
+          p=pathlib.Path("bridge-output")
+          q=json.loads((p/"request.json").read_text())
+          r=json.loads((p/"report.json").read_text())
+          v=next(x for x in r["streams"] if x["codec_type"]=="video")
+          a=next(x for x in r["streams"] if x["codec_type"]=="audio")
+          assert (v["width"],v["height"])==(q["width"],q["height"])
+          assert v["avg_frame_rate"]=="30/1"
+          assert abs(float(r["format"]["duration"])-sum(s["seconds"] for s in q["segments"]))<.2
+          assert a["codec_name"]=="aac"
+          m=re.search(r"max_volume:\s*(-?[0-9.]+) dB",(p/"audio-check.txt").read_text())
+          assert m and float(m.group(1))>-35
+          print("Media validation passed.")
+          PY
+          ffmpeg -v error -i bridge-output/final.mp4 -f null -
+          ffmpeg -v error -ss 2 -i bridge-output/final.mp4 -frames:v 1 bridge-output/preview.jpg
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: madarivo-chat-video-result
+          path: |
+            bridge-output/final.mp4
+            bridge-output/request.json
+            bridge-output/native-review.json
+            bridge-output/report.json
+            bridge-output/audio-check.txt
+            bridge-output/preview.jpg
+            bridge-output/voice-model-license.txt
+          if-no-files-found: warn
+          retention-days: 7
