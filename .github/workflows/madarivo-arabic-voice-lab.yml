@@ -1,0 +1,97 @@
+name: Arabic narration quality lab
+on:
+  push:
+    branches: [madarivo/studio-config]
+    paths: ['.github/workflows/madarivo-arabic-voice-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  piper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install speech tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          python -m pip install piper-tts
+          mkdir -p voice-lab model
+          base=https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium
+          for f in ar_JO-kareem-medium.onnx ar_JO-kareem-medium.onnx.json MODEL_CARD; do
+            curl --fail --location --retry 2 --max-time 180 "$base/$f" -o "model/$f"
+          done
+          cp model/MODEL_CARD voice-lab/piper-model-card.txt
+      - name: Compare original and diacritized speech at natural speed
+        run: |
+          python - <<'PY'
+          import subprocess,pathlib,json
+          p=pathlib.Path("voice-lab")
+          texts={"01-piper-original":"لحظة واحدة قد تحمي حسابك. لا تتبع رابطًا مجهول المصدر. تحقق قبل النقر، وافتح الموقع الرسمي بنفسك.","02-piper-vocalized":"لَحْظَةٌ وَاحِدَةٌ قَدْ تَحْمِي حِسَابَكَ. لَا تَتَّبِعْ رَابِطًا مَجْهُولَ الْمَصْدَرِ. تَحَقَّقْ قَبْلَ النَّقْرِ، وَافْتَحِ الْمَوْقِعَ الرَّسْمِيَّ بِنَفْسِكَ."}
+          report={}
+          for name,txt in texts.items():
+              raw=p/(name+".wav")
+              subprocess.run(["python","-m","piper","-m","model/ar_JO-kareem-medium.onnx","-f",str(raw)],input=txt+"\n",text=True,check=True)
+              subprocess.run(["ffmpeg","-v","error","-y","-i",str(raw),"-af","loudnorm=I=-16:TP=-1.5:LRA=11","-c:a","libmp3lame","-b:a","192k",str(p/(name+".mp3"))],check=True)
+              duration=float(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1",str(raw)],text=True))
+              assert duration>0
+              report[name]={"seconds":duration,"script":txt,"speed":1.0}
+          (p/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arabic-piper-ab-samples
+          path: |
+            voice-lab/*.mp3
+            voice-lab/*.json
+            voice-lab/*.txt
+          if-no-files-found: error
+          retention-days: 7
+  silma:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU speech model
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg libsndfile1
+          python -m pip install torch==2.7.1 torchaudio==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install silma-tts==1.0.5 torchcodec==0.5
+      - name: Test documented demo voice at natural tempo
+        env:
+          OMP_NUM_THREADS: '2'
+          MKL_NUM_THREADS: '2'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          mkdir -p voice-lab
+          python - <<'PY'
+          from importlib.resources import files
+          from silma_tts.api import SilmaTTS
+          import json,pathlib,time
+          p=pathlib.Path("voice-lab")
+          # Only the package's own documented reference; no private voice uploads.
+          reference=files("silma_tts").joinpath("infer/ref_audio_samples/ar.ref.24k.wav")
+          assert reference.is_file()
+          text="لَحْظَةٌ وَاحِدَةٌ قَدْ تَحْمِي حِسَابَكَ. لَا تَتَّبِعْ رَابِطًا مَجْهُولَ الْمَصْدَرِ. تَحَقَّقْ قَبْلَ النَّقْرِ، وَافْتَحِ الْمَوْقِعَ الرَّسْمِيَّ بِنَفْسِكَ."
+          model=SilmaTTS(device="cpu",enable_normalizer=False,force_tashkeel=False)
+          start=time.monotonic()
+          wav,sr,_=model.infer(ref_file=str(reference),ref_text="ويدقق النظر في القرآن الكريم وسائر الكتب السماوية ويتبع مسالك الرسل العظام عليهم الصلاة والسلام.",gen_text=text,file_wave=str(p/"03-silma.wav"),seed=42,speed=1.0,nfe_step=24,normalize_numbers=False,force_tashkeel=False)
+          assert len(wav)>0 and sr>0
+          (p/"report.json").write_text(json.dumps({"seconds":len(wav)/sr,"compute_seconds":time.monotonic()-start,"script":text,"speed":1.0,"reference":"official package demo; evaluation only; verify voice rights before production"},ensure_ascii=False,indent=2))
+          PY
+          ffmpeg -v error -y -i voice-lab/03-silma.wav -af loudnorm=I=-16:TP=-1.5:LRA=11 -c:a libmp3lame -b:a 192k voice-lab/03-silma.mp3
+          ffmpeg -v error -i voice-lab/03-silma.mp3 -f null -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arabic-silma-evaluation-sample
+          path: |
+            voice-lab/*.mp3
+            voice-lab/*.json
+          if-no-files-found: error
+          retention-days: 7
