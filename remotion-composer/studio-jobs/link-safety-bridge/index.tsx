@@ -1,8 +1,9 @@
 import React from 'react';
 import {AbsoluteFill, Composition, registerRoot, useCurrentFrame, interpolate, spring, useVideoConfig} from 'remotion';
 
-const Film:React.FC=()=>{
- const f=useCurrentFrame(), {fps}=useVideoConfig(), second=f>=150, t=f%150;
+type Props = {sceneFrames: number[]};
+const Film:React.FC<Props>=({sceneFrames})=>{
+ const f=useCurrentFrame(), {fps}=useVideoConfig(), second=f>=sceneFrames[0], t=second?f-sceneFrames[0]:f;
  const appear=spring({frame:t,fps,config:{damping:19,stiffness:95}});
  const x=interpolate(t,[0,55,100],[170,0,0],{extrapolateRight:'clamp'});
  const scan=(f*4)%430;
@@ -23,8 +24,8 @@ const Film:React.FC=()=>{
  <div style={{position:'absolute',top:105,left:80,right:80,textAlign:'center',fontFamily:'Arial',fontSize:34,letterSpacing:5,color:'#83D9C4',direction:'ltr'}}>MADARIVO</div>
  <div style={{position:'absolute',top:235,left:80,right:80,textAlign:'center',fontWeight:700,fontSize:90,lineHeight:1.28,opacity:appear,transform:'translateY('+((1-appear)*40)+'px)'}}>{second?'تحقّق قبل النقر':'لحظة واحدة\nقد تحمي حسابك'}</div>
  <div style={{position:'absolute',top:1370,left:90,right:90,textAlign:'center',fontSize:53,lineHeight:1.5,opacity:appear}}>{second?'افتح الموقع الرسمي بنفسك':'لا تتبع رابطاً مجهول المصدر'}</div>
- <div style={{position:'absolute',bottom:140,left:90,right:90,height:8,background:'#315853',borderRadius:7,direction:'ltr'}}><div style={{width:(f/299*100)+'%',height:'100%',background:'#75E0C4',borderRadius:7}}/></div>
+ <div style={{position:'absolute',bottom:140,left:90,right:90,height:8,background:'#315853',borderRadius:7,direction:'ltr'}}><div style={{width:(f/Math.max(1,sceneFrames.reduce((a,b)=>a+b,0)-1)*100)+'%',height:'100%',background:'#75E0C4',borderRadius:7}}/></div>
  </AbsoluteFill>
 };
-const Root:React.FC=()=> <Composition id="LinkSafetyBridge" component={Film} width={1080} height={1920} fps={30} durationInFrames={300}/>;
+const Root:React.FC=()=> <Composition id="LinkSafetyBridge" component={Film} width={1080} height={1920} fps={30} durationInFrames={300} defaultProps={{sceneFrames:[150,150]}} calculateMetadata={({props})=>({durationInFrames:props.sceneFrames.reduce((a,b)=>a+b,0)})}/>;
 registerRoot(Root);
