@@ -1,0 +1,51 @@
+name: Madarivo agent capability audit
+on:
+  push:
+    branches:
+      - madarivo/studio-config
+    paths:
+      - '.github/workflows/madarivo-capabilities.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-hosny-amiri fonts-noto-core
+          make setup PYTHON_VERSION=3.12
+      - name: Read actual agent capability envelope
+        run: |
+          mkdir -p capability-audit
+          .venv/bin/python - <<'PY'
+          from tools.tool_registry import registry
+          import json,pathlib
+          registry.discover()
+          p=pathlib.Path("capability-audit")
+          for name, data in [("support-envelope",registry.support_envelope()),("provider-menu",registry.provider_menu())]:
+              (p/(name+".json")).write_text(json.dumps(data,ensure_ascii=False,indent=2,default=str))
+          print((p/"support-envelope.json").read_text())
+          PY
+      - name: Record installed pipeline names
+        run: |
+          find pipeline_defs -maxdepth 1 -name '*.yaml' | sort > capability-audit/pipelines.txt
+          cat capability-audit/pipelines.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: madarivo-agent-capabilities
+          path: capability-audit/
+          if-no-files-found: error
+          retention-days: 7
