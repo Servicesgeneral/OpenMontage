@@ -1,0 +1,50 @@
+name: Madarivo Studio smoke test
+on:
+  push:
+    branches:
+      - madarivo/studio-setup
+    paths:
+      - '.github/workflows/madarivo-studio-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+      - name: Install rendering prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core
+          python --version
+          node --version
+          ffmpeg -version | head -n 1
+      - name: Install OpenMontage without API keys
+        run: make setup PYTHON_VERSION=3.12
+      - name: Render official zero-key demo
+        run: |
+          .venv/bin/python render_demo.py --list
+          .venv/bin/python render_demo.py code-to-screen
+      - name: Validate actual MP4
+        run: |
+          test -s projects/demos/renders/code-to-screen.mp4
+          ffprobe -v error -show_format -show_streams -of json projects/demos/renders/code-to-screen.mp4 > render-report.json
+          cat render-report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: madarivo-openmontage-smoke-test
+          path: |
+            projects/demos/renders/code-to-screen.mp4
+            render-report.json
+          if-no-files-found: error
+          retention-days: 7
