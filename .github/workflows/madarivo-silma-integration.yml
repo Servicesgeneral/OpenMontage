@@ -1,0 +1,155 @@
+name: Madarivo SILMA natural narration integration
+on:
+  push:
+    branches: [madarivo/silma-integration]
+    paths:
+      - '.github/workflows/madarivo-silma-integration.yml'
+      - 'studio-requests/current.json'
+      - 'remotion-composer/studio-jobs/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  narration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install tested SILMA CPU stack
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg libsndfile1
+          python -m pip install torch==2.7.1 torchaudio==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install silma-tts==1.0.5 torchcodec==0.5
+      - name: Fetch explicitly commercial reference voice
+        run: |
+          mkdir -p narration-output
+          curl -fL --retry 3 --max-time 120 https://raw.githubusercontent.com/SILMA-AI/silma-tts/main/src/silma_tts/infer/ref_audio_samples/silma-ref-voice-commercial.wav -o /tmp/commercial.wav
+          test "$(git hash-object /tmp/commercial.wav)" = 6a61f9aee76744c5ffca46d377eb13cabafedecf
+          curl -fL --retry 3 --max-time 120 https://raw.githubusercontent.com/SILMA-AI/silma-tts/main/README.md -o narration-output/provider-license.md
+          grep -q 'silma-ref-voice-commercial.wav' narration-output/provider-license.md
+      - name: Generate voice and derive scene timing without time compression
+        env:
+          OMP_NUM_THREADS: '2'
+          MKL_NUM_THREADS: '2'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          python - <<'PY'
+          import json, pathlib, math, subprocess, re, hashlib
+          from silma_tts.api import SilmaTTS
+          p=pathlib.Path("narration-output")
+          q=json.loads(pathlib.Path("studio-requests/current.json").read_text())
+          assert q["id"]=="link-safety-bridge" and q["fps"]==30 and len(q["segments"])==2
+          texts=["لَحْظَةٌ وَاحِدَةٌ قَدْ تَحْمِي حِسَابَكَ. لَا تَتَّبِعْ رَابِطًا مَجْهُولَ الْمَصْدَرِ.","تَحَقَّقْ قَبْلَ النَّقْرِ، وَافْتَحِ الْمَوْقِعَ الرَّسْمِيَّ بِنَفْسِكَ."]
+          for a,b in zip(texts,q["segments"]):
+              norm=lambda t:re.sub(r"[\u064b-\u065f\u0670]","",t)
+              assert norm(a)==norm(b["narration"])
+          model=SilmaTTS(device="cpu",enable_normalizer=False,force_tashkeel=False)
+          frames=[]; rows=[]
+          for i,txt in enumerate(texts):
+              raw=p/f"raw-{i}.wav"
+              wave,sr,_=model.infer(ref_file="/tmp/commercial.wav",ref_text="",gen_text=txt,file_wave=str(raw),seed=42+i,speed=1.0,nfe_step=24,normalize_numbers=False,force_tashkeel=False)
+              assert sr>0 and len(wave)>0
+              duration=len(wave)/sr
+              assert .5<duration<45
+              n=math.ceil((duration+.65)*30)
+              frames.append(n)
+              subprocess.run(["ffmpeg","-v","error","-y","-i",str(raw),"-af",f"aresample=48000,adelay=150:all=1,apad,atrim=end_sample={n*1600}","-ar","48000","-ac","1",str(p/f"scene-{i}.wav")],check=True)
+              rows.append({"script":txt,"raw_seconds":duration,"scene_frames":n,"speed":1.0})
+          assert sum(frames)<=1800
+          (p/"concat.txt").write_text("".join(f"file 'scene-{i}.wav'\n" for i in range(len(frames))))
+          subprocess.run(["ffmpeg","-v","error","-y","-f","concat","-safe","0","-i",str(p/"concat.txt"),"-c:a","pcm_s16le",str(p/"combined.wav")],check=True)
+          subprocess.run(["ffmpeg","-v","error","-y","-i",str(p/"combined.wav"),"-af",f"loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,apad,atrim=end_sample={sum(frames)*1600}","-ar","48000","-ac","1",str(p/"narration.wav")],check=True)
+          (p/"props.json").write_text(json.dumps({"sceneFrames":frames}))
+          (p/"voice-report.json").write_text(json.dumps({"provider":"SILMA TTS 1.0.5","voice":"silma-ref-voice-commercial.wav","reference_sha256":hashlib.sha256(pathlib.Path("/tmp/commercial.wav").read_bytes()).hexdigest(),"reference_transcript":"automatic by provider; human review pending","license_source":"https://github.com/SILMA-AI/silma-tts#license","ai_generated":True,"segments":rows,"duration_seconds":sum(frames)/30},ensure_ascii=False,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: silma-commercial-narration
+          path: |
+            narration-output/narration.wav
+            narration-output/props.json
+            narration-output/voice-report.json
+            narration-output/provider-license.md
+          if-no-files-found: error
+          retention-days: 7
+  render:
+    needs: narration
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+      - uses: actions/download-artifact@v4
+        with:
+          name: silma-commercial-narration
+          path: bridge-output
+      - name: Install native rendering stack
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg fonts-hosny-amiri fonts-noto-core
+          make setup PYTHON_VERSION=3.12
+      - name: Render with narration-derived scene durations
+        run: |
+          .venv/bin/python - <<'PY'
+          import json,pathlib
+          from tools.video.video_compose import VideoCompose
+          p=pathlib.Path("bridge-output").resolve()
+          q=json.loads(pathlib.Path("studio-requests/current.json").read_text())
+          voice=json.loads((p/"voice-report.json").read_text())
+          props=json.loads((p/"props.json").read_text())
+          assert len(props["sceneFrames"])==2 and all(type(n)==int and n>0 for n in props["sceneFrames"])
+          assert q["id"]=="link-safety-bridge" and q["composition_id"]=="LinkSafetyBridge"
+          public=p/"public";public.mkdir(exist_ok=True)
+          edit={"render_runtime":"remotion","composition_mode":"atelier","total_duration_seconds":sum(props["sceneFrames"])/30,"bespoke":{"entry":"remotion-composer/studio-jobs/link-safety-bridge/index.tsx","composition_id":"LinkSafetyBridge","art_direction":q["art_direction"],"public_dir":str(public),"props_path":str(p/"props.json"),"concurrency":2,"crf":18}}
+          result=VideoCompose().execute({"operation":"render","edit_decisions":edit,"audio_path":str(p/"narration.wav"),"output_path":str(p/"final.mp4"),"script_text":" ".join(s["script"] for s in voice["segments"])})
+          (p/"native-review.json").write_text(json.dumps({"success":result.success,"error":result.error,"data":result.data},ensure_ascii=False,indent=2,default=str))
+          if not result.success:raise RuntimeError(result.error)
+          PY
+      - name: Validate audio and video
+        run: |
+          ffprobe -v error -show_streams -show_format -of json bridge-output/final.mp4 > bridge-output/report.json
+          ffmpeg -hide_banner -i bridge-output/final.mp4 -vn -af volumedetect -f null - 2>bridge-output/audio-check.txt
+          python - <<'PY'
+          import json,pathlib,re
+          p=pathlib.Path("bridge-output")
+          r=json.loads((p/"report.json").read_text());q=json.loads((p/"props.json").read_text())
+          v=next(s for s in r["streams"] if s["codec_type"]=="video")
+          a=next(s for s in r["streams"] if s["codec_type"]=="audio")
+          assert (v["width"],v["height"],v["avg_frame_rate"])==(1080,1920,"30/1")
+          assert a["codec_name"]=="aac" and v["codec_name"]=="h264"
+          assert abs(float(r["format"]["duration"])-sum(q["sceneFrames"])/30)<.2
+          m=re.search(r"max_volume:\s*(-?[0-9.]+) dB",(p/"audio-check.txt").read_text())
+          assert m and float(m.group(1))>-35
+          PY
+          ffmpeg -v error -i bridge-output/final.mp4 -f null -
+          ffmpeg -v error -ss 2 -i bridge-output/final.mp4 -frames:v 1 bridge-output/preview.jpg
+          printf 'AI-generated Arabic narration; commercial reference from SILMA. Human listening review required before publication.\n' > bridge-output/NOTICE.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: madarivo-silma-video
+          path: |
+            bridge-output/final.mp4
+            bridge-output/voice-report.json
+            bridge-output/provider-license.md
+            bridge-output/props.json
+            bridge-output/native-review.json
+            bridge-output/report.json
+            bridge-output/audio-check.txt
+            bridge-output/preview.jpg
+            bridge-output/NOTICE.txt
+          if-no-files-found: warn
+          retention-days: 7
