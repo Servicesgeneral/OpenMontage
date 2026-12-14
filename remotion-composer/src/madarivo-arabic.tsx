@@ -1,7 +1,7 @@
 import React from "react";
 import {AbsoluteFill, Composition, registerRoot, useCurrentFrame, interpolate, Easing} from "remotion";
 
-const scenes=[
+const defaultScenes=[
  {tag:"01 / التنبيه",title:"رابط واحد قد\nيعرّض حسابك للخطر",sub:"لا تضغط قبل أن تتحقق",accent:"#F9C66A",kind:"alert"},
  {tag:"02 / التحقق",title:"افحص عنوان الموقع",sub:"انتبه للأحرف الزائدة والنطاقات المشابهة",accent:"#36D9B0",kind:"search"},
  {tag:"03 / الحماية",title:"لا تشارك رمز التحقق",sub:"لا تدخل كلمة المرور من رابط مجهول",accent:"#F9C66A",kind:"lock"},
@@ -33,7 +33,8 @@ const IconArt:React.FC<{kind:string;accent:string;frame:number}>=({kind,accent,f
  </>}
  </g></svg>
 };
-const Reel:React.FC=()=>{
+type Scene = typeof defaultScenes[number];
+const Reel:React.FC<{scenes:Scene[]}>=({scenes})=>{
  const f=useCurrentFrame(), idx=Math.min(3,Math.floor(f/150)), t=f-idx*150, s=scenes[idx];
  const enter=interpolate(t,[0,18],[0,1],{...clamp,easing:Easing.out(Easing.cubic)});
  const leave=interpolate(t,[136,149],[1,0],clamp);
@@ -58,5 +59,5 @@ const Reel:React.FC=()=>{
  <div style={{position:"absolute",bottom:130,left:0,right:0,textAlign:"center",fontFamily:"Arial",fontSize:38,color:"#B3DAD5",direction:"ltr"}}>madarivo.com</div>
  </AbsoluteFill>
 };
-const Root:React.FC=()=> <Composition id="MadarivoArabicReel" component={Reel} width={1080} height={1920} fps={30} durationInFrames={600}/>;
+const Root:React.FC=()=> <Composition id="MadarivoArabicReel" component={Reel} width={1080} height={1920} fps={30} durationInFrames={600} defaultProps={{scenes:defaultScenes}}/>;
 registerRoot(Root);
