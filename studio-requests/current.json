@@ -1,0 +1,20 @@
+{
+  "id": "link-safety-bridge",
+  "title": "تحقق قبل النقر",
+  "mode": "bespoke-remotion",
+  "composition_id": "LinkSafetyBridge",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "art_direction": "Dark teal visual field; a floating phone and incoming link; amber warning changes to a green verification scan; Amiri Arabic typography.",
+  "segments": [
+    {
+      "seconds": 5,
+      "narration": "لحظة واحدة قد تحمي حسابك. لا تتبع رابطًا مجهول المصدر."
+    },
+    {
+      "seconds": 5,
+      "narration": "تحقق قبل النقر، وافتح الموقع الرسمي بنفسك."
+    }
+  ]
+}
